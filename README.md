@@ -149,10 +149,10 @@ make help          # everything else
 
 | Jobs | Load | Workers × concurrency | Failure mix | Throughput (jobs/s) | p50 | p95 | p99 | Recovered | Dead-lettered |
 |---:|---|---|---|---:|---:|---:|---:|---:|---:|
-| 10,000 | burst | 4 × 32 | 10% transient, 0.5% poison | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| 10,000 | 2,000/s | 4 × 32 | 10% transient, 0.5% poison | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| 10,000 | burst | 4 × 32 | 10% transient, 0.5% poison | 7,231 | 269 ms | 574 ms | 738 ms | 1,023 / 1,023 | 48 / 48 |
+| 10,000 | 2,000/s | 4 × 32 | 10% transient, 0.5% poison | 1,813 | 12.1 ms | 193 ms | 266 ms | 1,023 / 1,023 | 48 / 48 |
 
-<sub>Hardware: _TBD_. Regenerate with `make bench`, which prints these rows as Markdown.</sub>
+<sub>Hardware: GitHub Actions `ubuntu-latest` runner (4 vCPU), Redis 7.4 service container, from CI run 48171143761. Regenerate with `make bench`, which prints these rows as Markdown.</sub>
 
 **How to read the numbers:**
 - **Burst** enqueues all 10k jobs at once, so its latency is mostly queueing delay. It measures peak throughput.
