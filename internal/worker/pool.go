@@ -2,9 +2,12 @@ package worker
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -46,6 +49,15 @@ type Config struct {
 	// Default 1s; negative disables it (run internal/scheduler yourself).
 	SchedulerInterval time.Duration
 
+	// WorkerID identifies this process in the worker registry
+	// (default "<hostname>-<pid>-<random>").
+	WorkerID string
+	// RegistryInterval is how often the worker publishes its liveness record
+	// (state, in-flight and processed counts, host metadata). The record
+	// expires after 3 intervals without a heartbeat. Only used if the
+	// consumer implements queue.WorkerRegistry. Default 5s; negative disables.
+	RegistryInterval time.Duration
+
 	// DequeueWait is how long one Dequeue call blocks (default 1s). It only
 	// affects how often the fetch loop wakes up when idle.
 	DequeueWait time.Duration
@@ -85,6 +97,12 @@ func (c *Config) setDefaults() {
 	}
 	if c.DequeueWait <= 0 {
 		c.DequeueWait = time.Second
+	}
+	if c.WorkerID == "" {
+		c.WorkerID = defaultWorkerID()
+	}
+	if c.RegistryInterval == 0 {
+		c.RegistryInterval = 5 * time.Second
 	}
 	if c.HeartbeatInterval <= 0 {
 		c.HeartbeatInterval = 10 * time.Second
@@ -131,6 +149,11 @@ type Pool struct {
 
 	inFlight  atomic.Int64
 	abandoned atomic.Int64
+	processed atomic.Int64
+	failed    atomic.Int64
+	draining  atomic.Bool
+	drainCh   chan struct{} // closed when Run starts draining
+	startedAt time.Time
 }
 
 // NewPool creates a Pool. The handler is typically a *Mux wrapped with
@@ -142,6 +165,15 @@ func NewPool(c queue.Consumer, h Handler, cfg Config) *Pool {
 
 // InFlight reports the number of jobs currently occupying a worker slot.
 func (p *Pool) InFlight() int { return int(p.inFlight.Load()) }
+
+// ID returns the worker ID published to the registry.
+func (p *Pool) ID() string { return p.cfg.WorkerID }
+
+// Processed reports how many job attempts finished (succeeded or failed).
+func (p *Pool) Processed() int64 { return p.processed.Load() }
+
+// Failed reports how many job attempts returned an error.
+func (p *Pool) Failed() int64 { return p.failed.Load() }
 
 // Abandoned reports how many handler goroutines were given up on after
 // ignoring cancellation (see Config.HardTimeoutGrace).
@@ -161,8 +193,24 @@ func (p *Pool) Run(ctx context.Context) error {
 	jobsCtx, abort := context.WithCancel(context.WithoutCancel(ctx))
 	defer abort()
 
+	p.startedAt = time.Now().UTC()
+	p.drainCh = make(chan struct{})
 	var bg sync.WaitGroup
 	defer bg.Wait()
+
+	// The registry heartbeat outlives ctx: a draining worker stays visible
+	// (as "draining") until Run returns, then deregisters.
+	if r, ok := p.consumer.(queue.WorkerRegistry); ok && p.cfg.RegistryInterval > 0 {
+		stopRegistry := make(chan struct{})
+		defer close(stopRegistry) // runs before bg.Wait (LIFO)
+		bg.Add(1)
+		go func() {
+			defer bg.Done()
+			// Detached: the record must keep updating while draining.
+			p.registryLoop(context.WithoutCancel(ctx), r, stopRegistry)
+		}()
+	}
+
 	if m, ok := p.consumer.(queue.Maintainer); ok && p.cfg.SchedulerInterval > 0 {
 		s := scheduler.New(m, scheduler.Config{Interval: p.cfg.SchedulerInterval, Logger: p.log})
 		bg.Add(1)
@@ -178,6 +226,8 @@ func (p *Pool) Run(ctx context.Context) error {
 	p.log.Info("worker pool started",
 		"concurrency", p.cfg.Concurrency, "queues", p.cfg.Queues)
 	p.fetchLoop(ctx, jobsCtx, sem, &wg)
+	p.draining.Store(true)
+	close(p.drainCh)
 
 	p.log.Info("worker pool draining", "in_flight", p.InFlight(), "timeout", p.cfg.ShutdownTimeout)
 	done := make(chan struct{})
@@ -300,6 +350,7 @@ func (p *Pool) process(jobsCtx context.Context, j *job.Job) {
 		log.Warn("lease lost while running; abandoning result", "err", err)
 		return
 	case err == nil:
+		p.processed.Add(1)
 		opErr = p.consumer.Ack(bctx, j)
 		log.Info("job completed")
 	case jobsCtx.Err() != nil:
@@ -307,12 +358,16 @@ func (p *Pool) process(jobsCtx context.Context, j *job.Job) {
 		opErr = p.consumer.Requeue(bctx, j)
 		log.Warn("job aborted by shutdown; requeued", "err", err)
 	case IsPermanent(err):
+		p.processed.Add(1)
+		p.failed.Add(1)
 		opErr = p.consumer.MoveToDLQ(bctx, j, err)
 		log.Error("job failed permanently; dead-lettered", "err", err)
 	default:
 		// delay = base * 2^RetryCount + jitter. The broker decides atomically
 		// whether a retry is still allowed; if not, it dead-letters instead
 		// and the delay is unused.
+		p.processed.Add(1)
+		p.failed.Add(1)
 		delay := p.cfg.RetryPolicy.Backoff(j.RetryCount)
 		opErr = p.consumer.Nack(bctx, j, err, delay)
 		switch {
@@ -399,4 +454,65 @@ func (p *Pool) heartbeat(ctx context.Context, j *job.Job, onLost func(), log *sl
 		close(done)
 		<-finished
 	}
+}
+
+// registryLoop publishes this worker's liveness record every
+// RegistryInterval until stop is closed, then deregisters it.
+func (p *Pool) registryLoop(ctx context.Context, r queue.WorkerRegistry, stop <-chan struct{}) {
+	ttl := 3 * p.cfg.RegistryInterval
+	hostname, _ := os.Hostname()
+	publish := func() {
+		state := queue.WorkerRunning
+		if p.draining.Load() {
+			state = queue.WorkerDraining
+		}
+		opCtx, cancel := context.WithTimeout(ctx, brokerOpTimeout)
+		defer cancel()
+		err := r.RegisterWorker(opCtx, queue.WorkerInfo{
+			ID:          p.cfg.WorkerID,
+			Hostname:    hostname,
+			PID:         os.Getpid(),
+			Queues:      p.cfg.Queues,
+			Concurrency: p.cfg.Concurrency,
+			State:       state,
+			InFlight:    p.InFlight(),
+			Processed:   p.Processed(),
+			Failed:      p.Failed(),
+			StartedAt:   p.startedAt,
+		}, ttl)
+		if err != nil {
+			p.log.Warn("worker heartbeat failed", "err", err)
+		}
+	}
+
+	publish()
+	t := time.NewTicker(p.cfg.RegistryInterval)
+	defer t.Stop()
+	drain := p.drainCh
+	for {
+		select {
+		case <-drain: // publish the state change now, not on the next tick
+			drain = nil
+			publish()
+		case <-stop:
+			opCtx, cancel := context.WithTimeout(ctx, brokerOpTimeout)
+			if err := r.DeregisterWorker(opCtx, p.cfg.WorkerID); err != nil {
+				p.log.Warn("worker deregistration failed; record will expire", "err", err, "ttl", ttl)
+			}
+			cancel()
+			return
+		case <-t.C:
+			publish()
+		}
+	}
+}
+
+func defaultWorkerID() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "worker"
+	}
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%s-%d-%s", host, os.Getpid(), hex.EncodeToString(b[:]))
 }

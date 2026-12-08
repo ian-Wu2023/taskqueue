@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -584,5 +585,88 @@ func TestPool_ShutdownRequeuesHandlerThatIgnoresCancellation(t *testing.T) {
 	// Requeued right away instead of waiting for its lease to expire.
 	if got := status(t, b, j.ID); got.Status != job.StatusPending || got.RetryCount != 0 {
 		t.Fatalf("got %+v", got)
+	}
+}
+
+// ---- worker registry heartbeat --------------------------------------------------
+
+func TestPool_PublishesHeartbeatAndDeregisters(t *testing.T) {
+	b := newBroker(t, queue.Options{})
+	ctx := context.Background()
+	release := make(chan struct{})
+	var started atomic.Int64
+	h := HandlerFunc(func(_ context.Context, j *job.Job) error {
+		if j.Type == "slow" {
+			started.Add(1)
+			<-release
+			return nil
+		}
+		if j.Type == "bad" {
+			return Permanent(errors.New("nope"))
+		}
+		return nil
+	})
+	for range 3 {
+		enqueue(t, b, "fast")
+	}
+	enqueue(t, b, "bad")
+
+	pool, stop := startPoolP(t, b, h, Config{
+		WorkerID:         "test-worker-1",
+		Queues:           []string{"critical", "default"},
+		Concurrency:      2,
+		RegistryInterval: 20 * time.Millisecond,
+		ShutdownTimeout:  5 * time.Second,
+	})
+	if pool.ID() != "test-worker-1" {
+		t.Fatalf("ID() = %q", pool.ID())
+	}
+
+	var w queue.WorkerInfo
+	eventually(t, "heartbeat with processed=4 failed=1", func() bool {
+		ws, _ := b.ListWorkers(ctx)
+		if len(ws) != 1 {
+			return false
+		}
+		w = ws[0]
+		return w.Processed == 4 && w.Failed == 1
+	})
+	host, _ := os.Hostname()
+	if w.ID != "test-worker-1" || w.State != queue.WorkerRunning || w.Hostname != host ||
+		w.PID != os.Getpid() || w.Concurrency != 2 || fmt.Sprint(w.Queues) != "[critical default]" ||
+		w.StartedAt.IsZero() || w.LastSeen.Before(w.StartedAt) {
+		t.Fatalf("record = %+v", w)
+	}
+
+	// While a job is in flight, a shutdown shows the worker as draining.
+	enqueue(t, b, "slow")
+	eventually(t, "slow job started", func() bool { return started.Load() == 1 })
+	eventually(t, "in_flight reported", func() bool {
+		ws, _ := b.ListWorkers(ctx)
+		return len(ws) == 1 && ws[0].InFlight == 1
+	})
+	stopped := make(chan error, 1)
+	go func() { stopped <- stop() }()
+	eventually(t, "draining state published", func() bool {
+		ws, _ := b.ListWorkers(ctx)
+		return len(ws) == 1 && ws[0].State == queue.WorkerDraining
+	})
+
+	close(release)
+	if err := <-stopped; err != nil {
+		t.Fatal(err)
+	}
+	if ws, _ := b.ListWorkers(ctx); len(ws) != 0 {
+		t.Fatalf("worker still registered after clean shutdown: %+v", ws)
+	}
+}
+
+func TestPool_DefaultWorkerIDIsUniquePerPool(t *testing.T) {
+	b := newBroker(t, queue.Options{})
+	a := NewPool(b, NewMux(), Config{Logger: quiet})
+	c := NewPool(b, NewMux(), Config{Logger: quiet})
+	host, _ := os.Hostname()
+	if a.ID() == c.ID() || !strings.HasPrefix(a.ID(), host+"-") {
+		t.Fatalf("ids %q, %q", a.ID(), c.ID())
 	}
 }

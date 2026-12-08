@@ -105,6 +105,41 @@ type Inspector interface {
 	ListDead(ctx context.Context, queue string, offset, limit int) ([]*job.Job, error)
 	// RetryDead moves a dead job back to pending with RetryCount reset.
 	RetryDead(ctx context.Context, id string) error
+	// Queues lists every queue that has ever received a job, sorted.
+	Queues(ctx context.Context) ([]string, error)
+}
+
+// Worker states reported in WorkerInfo.State.
+const (
+	WorkerRunning  = "running"  // fetching and processing jobs
+	WorkerDraining = "draining" // shutdown signalled; finishing in-flight jobs
+)
+
+// WorkerInfo is the liveness record a worker process publishes.
+type WorkerInfo struct {
+	ID          string    `json:"id"`
+	Hostname    string    `json:"hostname"`
+	PID         int       `json:"pid"`
+	Queues      []string  `json:"queues"`
+	Concurrency int       `json:"concurrency"`
+	State       string    `json:"state"`
+	InFlight    int       `json:"in_flight"` // jobs executing right now
+	Processed   int64     `json:"processed"` // attempts finished (succeeded + failed)
+	Failed      int64     `json:"failed"`    // attempts that returned an error
+	StartedAt   time.Time `json:"started_at"`
+	LastSeen    time.Time `json:"last_seen"`
+}
+
+// WorkerRegistry tracks live worker processes. Records expire on their own
+// if a worker stops heartbeating (crash, OOM kill, network partition), so a
+// listing never shows a dead node for longer than its TTL.
+type WorkerRegistry interface {
+	// RegisterWorker upserts info and (re)sets its time-to-live.
+	RegisterWorker(ctx context.Context, info WorkerInfo, ttl time.Duration) error
+	// DeregisterWorker removes a worker immediately (clean shutdown).
+	DeregisterWorker(ctx context.Context, id string) error
+	// ListWorkers returns live workers, sorted by ID.
+	ListWorkers(ctx context.Context) ([]WorkerInfo, error)
 }
 
 // Broker is the full contract a backend must satisfy.
@@ -113,6 +148,7 @@ type Broker interface {
 	Consumer
 	Maintainer
 	Inspector
+	WorkerRegistry
 	// Ping verifies connectivity (used by health checks).
 	Ping(ctx context.Context) error
 	Close() error

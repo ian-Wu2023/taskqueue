@@ -579,4 +579,93 @@ func runBrokerSuite(t *testing.T, newEnv brokerFactory) {
 			t.Fatalf("timeout = %v", got.Timeout)
 		}
 	})
+
+	// ---- worker registry ------------------------------------------------------
+
+	t.Run("WorkerRegistryLifecycle", func(t *testing.T) {
+		e := newEnv(t, Options{})
+		started := e.clock.Now().Add(-time.Hour)
+		w1 := WorkerInfo{ID: "b-host", Hostname: "host", PID: 7, Queues: []string{"default"},
+			Concurrency: 4, State: WorkerRunning, InFlight: 2, Processed: 10, Failed: 1, StartedAt: started}
+		w2 := WorkerInfo{ID: "a-host", State: WorkerRunning}
+		if err := e.b.RegisterWorker(ctx, w1, 15*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.b.RegisterWorker(ctx, w2, 15*time.Second); err != nil {
+			t.Fatal(err)
+		}
+
+		ws, err := e.b.ListWorkers(ctx)
+		if err != nil || len(ws) != 2 || ws[0].ID != "a-host" || ws[1].ID != "b-host" {
+			t.Fatalf("list = %+v, %v (want sorted by id)", ws, err)
+		}
+		got := ws[1]
+		if got.PID != 7 || got.Processed != 10 || got.InFlight != 2 || !got.StartedAt.Equal(started) ||
+			!got.LastSeen.Equal(e.clock.Now()) {
+			t.Fatalf("record = %+v", got)
+		}
+		// The record key carries a real Redis TTL.
+		if ttl := e.rdb.PTTL(ctx, e.b.workerKey("b-host")).Val(); ttl <= 0 || ttl > 15*time.Second {
+			t.Fatalf("ttl = %v", ttl)
+		}
+
+		// Heartbeat updates in place.
+		e.clock.Advance(5 * time.Second)
+		w1.Processed, w1.State = 11, WorkerDraining
+		_ = e.b.RegisterWorker(ctx, w1, 15*time.Second)
+		ws, _ = e.b.ListWorkers(ctx)
+		if ws[1].Processed != 11 || ws[1].State != WorkerDraining || len(ws) != 2 {
+			t.Fatalf("after heartbeat: %+v", ws)
+		}
+
+		// w2 stops heartbeating: gone once its TTL passes; w1 is still fresh.
+		e.clock.Advance(11 * time.Second) // w2 last seen 16s ago, w1 11s ago
+		ws, _ = e.b.ListWorkers(ctx)
+		if len(ws) != 1 || ws[0].ID != "b-host" {
+			t.Fatalf("after w2 expiry: %+v", ws)
+		}
+
+		// Clean shutdown removes immediately.
+		if err := e.b.DeregisterWorker(ctx, "b-host"); err != nil {
+			t.Fatal(err)
+		}
+		if ws, _ = e.b.ListWorkers(ctx); len(ws) != 0 {
+			t.Fatalf("after deregister: %+v", ws)
+		}
+		if n := e.rdb.Exists(ctx, e.b.workerKey("b-host")).Val(); n != 0 {
+			t.Fatal("record key not deleted")
+		}
+	})
+
+	t.Run("WorkerRegistryPrunesIndexOnHeartbeat", func(t *testing.T) {
+		e := newEnv(t, Options{})
+		_ = e.b.RegisterWorker(ctx, WorkerInfo{ID: "dead"}, time.Second)
+		e.clock.Advance(time.Minute)
+		_ = e.b.RegisterWorker(ctx, WorkerInfo{ID: "alive"}, time.Second)
+		if ids := e.rdb.ZRange(ctx, e.b.workersKey(), 0, -1).Val(); len(ids) != 1 || ids[0] != "alive" {
+			t.Fatalf("index = %v, stale entries should be pruned", ids)
+		}
+	})
+
+	t.Run("WorkerRegistryRejectsBadInput", func(t *testing.T) {
+		e := newEnv(t, Options{})
+		if err := e.b.RegisterWorker(ctx, WorkerInfo{}, time.Second); err == nil {
+			t.Fatal("empty id accepted")
+		}
+		if err := e.b.RegisterWorker(ctx, WorkerInfo{ID: "x"}, 0); err == nil {
+			t.Fatal("zero ttl accepted")
+		}
+	})
+
+	t.Run("QueuesListsKnownQueuesSorted", func(t *testing.T) {
+		e := newEnv(t, Options{})
+		if qs, _ := e.b.Queues(ctx); len(qs) != 0 {
+			t.Fatalf("fresh broker queues = %v", qs)
+		}
+		_ = e.b.Enqueue(ctx, mk(t, "a", job.WithQueue("low")))
+		_ = e.b.EnqueueIn(ctx, mk(t, "a", job.WithQueue("critical")), time.Hour)
+		if qs, _ := e.b.Queues(ctx); fmt.Sprint(qs) != "[critical low]" {
+			t.Fatalf("queues = %v", qs)
+		}
+	})
 }
