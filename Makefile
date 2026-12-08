@@ -37,6 +37,17 @@ logs: ## Tail Redis logs
 redis-cli: ## Open redis-cli inside the container
 	$(COMPOSE) exec redis redis-cli
 
+##@ Full stack (Docker)
+.PHONY: stack stack-down demo-docker
+stack: ## Build and start Redis + API + 2 workers (http://localhost:8080)
+	$(COMPOSE) up -d --build --wait
+
+stack-down: ## Stop the full stack (keeps data volume)
+	$(COMPOSE) --profile demo --profile tools down
+
+demo-docker: ## Run the 10k-job benchmark inside Docker
+	$(COMPOSE) run --rm demo
+
 ##@ Development
 .PHONY: fmt vet lint tidy
 fmt: ## Format code (gofmt + goimports via golangci-lint)
@@ -67,6 +78,16 @@ cover: ## Unit + integration tests with HTML coverage report
 	go test -race -count=1 -tags=integration -coverprofile=$(COVER_FILE) -covermode=atomic ./...
 	go tool cover -html=$(COVER_FILE) -o coverage.html
 	@go tool cover -func=$(COVER_FILE) | tail -1
+
+##@ Benchmark
+.PHONY: demo bench
+demo: up ## Run the 10k-job end-to-end demo against local Redis
+	go run ./cmd/demo
+
+bench: up ## Print burst + steady-load benchmark rows as Markdown (for the README)
+	@go run ./cmd/demo -format markdown
+	@echo
+	@go run ./cmd/demo -rate 2000 -format markdown
 
 ##@ Build & run
 .PHONY: build run-server run-worker clean

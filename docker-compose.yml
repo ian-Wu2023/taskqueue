@@ -1,9 +1,23 @@
 name: taskqueue
 
+# `docker compose up` starts Redis, the REST API and two worker replicas.
+#   docker compose exec api tq-cli stats
+#   docker compose run --rm demo            # 10,000-job benchmark
+#   docker compose up -d --scale worker=4   # more worker nodes
+
+x-app: &app
+  build: .
+  image: taskqueue:local
+  environment:
+    REDIS_ADDR: redis:6379
+    TQ_API_TOKEN: ${TQ_API_TOKEN:-}
+  depends_on:
+    redis:
+      condition: service_healthy
+
 services:
   redis:
     image: redis:7.4-alpine
-    container_name: taskqueue-redis
     command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
@@ -19,10 +33,35 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s # give Redis time to flush AOF/RDB on shutdown
 
-  # Optional web UI for inspecting keys: `make up-tools`
+  api:
+    <<: *app
+    command: ["server", "-addr", ":8080"]
+    ports:
+      - "${API_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "tq-cli", "-addr", "http://localhost:8080", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: ["worker", "-concurrency", "16", "-queues", "critical,default,low", "-shutdown-timeout", "30s"]
+    deploy:
+      replicas: 2
+    stop_grace_period: 40s # longer than -shutdown-timeout so jobs can drain
+    restart: unless-stopped
+
+  demo:
+    <<: *app
+    profiles: ["demo"]
+    entrypoint: ["demo"]
+    command: ["-jobs", "10000"]
+
+  # Optional web UI for inspecting keys: docker compose --profile tools up -d
   redis-insight:
     image: redis/redisinsight:latest
-    container_name: taskqueue-redisinsight
     profiles: ["tools"]
     ports:
       - "5540:5540"
